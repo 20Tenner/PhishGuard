@@ -1,0 +1,30 @@
+name: Generate hash-verified locks
+on:
+  push:
+    branches: [security/hash-locks]
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Generate application and development locks
+        run: |
+          cp requirements.txt requirements.in
+          { printf '%s\n' '-r requirements.in' '-c requirements.txt'; cat requirements-dev.txt; } > requirements-dev.in
+          python -m pip install pip-tools==7.7.0
+          python -m piptools compile --generate-hashes --strip-extras --allow-unsafe --no-emit-index-url --no-emit-trusted-host --output-file requirements.txt requirements.in
+          python -m piptools compile --generate-hashes --strip-extras --allow-unsafe --no-emit-index-url --no-emit-trusted-host --output-file requirements-dev.txt requirements-dev.in
+          echo PHISHGUARD_APP_LOCK_START
+          cat requirements.txt
+          echo PHISHGUARD_APP_LOCK_END
+          echo PHISHGUARD_DEV_LOCK_START
+          cat requirements-dev.txt
+          echo PHISHGUARD_DEV_LOCK_END
