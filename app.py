@@ -1,9 +1,27 @@
+import ipaddress
 import os
 import re
+import time
+from functools import lru_cache
+from urllib.parse import urlsplit
 import requests
 from flask import Flask, render_template_string, request
 
 app = Flask(__name__)
+# Bound untrusted form input before parsing or performing reputation lookups.
+app.config["MAX_CONTENT_LENGTH"] = 128 * 1024
+MAX_URL_LENGTH = 4096
+MAX_EMAIL_LINKS = 5
+LOOKUP_TIMEOUT = (3.05, 5)
+
+@app.after_request
+def security_headers(response):
+    # Results can include sensitive email content and URLs.
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 # Reads your key securely from Environment Variables (optional for local testing)
 GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY", "")
@@ -213,14 +231,14 @@ HTML_PAGE = """
                 {% endfor %}
               </ul>
             {% else %}
-              <p>No obvious phishing signals detected.</p>
+              <p>No obvious phishing signals detected. This does not guarantee the email is safe.</p>
             {% endif %}
           </div>
         {% endif %}
       </div>
     </div>
 
-    <footer>Runs locally with OpenPhish & rule-based checks • No data stored</footer>
+    <footer>Uses the OpenPhish feed and rule-based checks. If Google Safe Browsing is configured, submitted URLs (including links from emails) are sent to Google. Avoid submitting confidential links. A low risk result is not proof of safety.</footer>
   </div>
 
   <script>
@@ -241,21 +259,59 @@ CREDENTIAL_WORDS = ["verify your account", "confirm your password", "reset your 
 SHORTENERS = ["bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd"]
 
 
-def check_url(url):
-    normalized = url.strip().rstrip("/")
-
-    # 1. Check OpenPhish free feed (no API key needed)
+def parse_http_url(url):
+    """Validate the scheme and authority without requesting the submitted URL."""
+    if not url or len(url) > MAX_URL_LENGTH:
+        return None
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url):
+        return None
     try:
-        feed = requests.get(OPENPHISH_FEED_URL, timeout=10).text.splitlines()
-        openphish_set = {line.strip().rstrip("/") for line in feed if line.strip()}
-        if normalized in openphish_set:
-            return {"risk": "HIGH", "source": "Matched in OpenPhish Community Feed"}
-    except requests.RequestException:
-        pass
+        parsed = urlsplit(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            return None
+        # Accessing port validates malformed or out-of-range port numbers.
+        _ = parsed.port
+        return parsed
+    except ValueError:
+        return None
 
-    # 2. Check Google Safe Browsing v4 (if API key is set)
+
+@lru_cache(maxsize=1)
+def openphish_feed(cache_period):
+    """Cache a successful feed for up to five minutes, per process."""
+    response = requests.get(
+        OPENPHISH_FEED_URL, timeout=LOOKUP_TIMEOUT, allow_redirects=False
+    )
+    response.raise_for_status()
+    if response.status_code != 200:
+        raise ValueError("Unexpected feed status")
+    feed = frozenset(
+        line.strip() for line in response.text.splitlines()
+        if parse_http_url(line.strip())
+    )
+    if not feed:
+        raise ValueError("Empty or invalid OpenPhish feed")
+    return feed
+
+
+def check_url(url):
+    normalized = url.strip()
+    parsed = parse_http_url(normalized)
+    if parsed is None:
+        return {"risk": "MED", "source": "Invalid HTTP(S) URL; reputation scan not performed."}
+    if parsed.username is not None or parsed.password is not None:
+        return {"risk": "MED", "source": "URL contains user information; scan not performed to avoid disclosing credentials."}
+
+    unavailable = []
+    try:
+        feed = openphish_feed(int(time.monotonic() // 300))
+        if normalized in feed:
+            return {"risk": "HIGH", "source": "Matched in OpenPhish Community Feed"}
+    except (requests.RequestException, ValueError):
+        unavailable.append("OpenPhish")
+
     if GOOGLE_API_KEY:
-        endpoint = f"https://safebrowsing.googleapis.com/v4/threatMatches:find?key={GOOGLE_API_KEY}"
+        endpoint = "https://safebrowsing.googleapis.com/v4/threatMatches:find"
         payload = {
             "client": {"clientId": "phishingcheckerweb", "clientVersion": "1.0.0"},
             "threatInfo": {
@@ -266,14 +322,27 @@ def check_url(url):
             },
         }
         try:
-            resp = requests.post(endpoint, json=payload, timeout=10)
-            matches = resp.json().get("matches", [])
+            response = requests.post(
+                endpoint, params={"key": GOOGLE_API_KEY}, json=payload,
+                timeout=LOOKUP_TIMEOUT, allow_redirects=False
+            )
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise ValueError("Unexpected Safe Browsing status")
+            data = response.json()
+            if not isinstance(data, dict):
+                raise ValueError("Invalid Safe Browsing response")
+            matches = data.get("matches", [])
+            if not isinstance(matches, list):
+                raise ValueError("Invalid Safe Browsing matches")
             if matches:
-                return {"risk": "HIGH", "source": f"Google Safe Browsing ({matches[0]['threatType']})"}
-        except requests.RequestException:
-            pass
+                return {"risk": "HIGH", "source": "Matched in Google Safe Browsing"}
+        except (requests.RequestException, ValueError):
+            unavailable.append("Google Safe Browsing")
 
-    return {"risk": "LOW", "source": "No threat match found"}
+    if unavailable:
+        return {"risk": "MED", "source": "Scan incomplete: " + ", ".join(unavailable) + " unavailable."}
+    return {"risk": "LOW", "source": "No threat match found. This does not guarantee the URL is safe."}
 
 
 def check_email(sender, subject, body):
@@ -301,19 +370,35 @@ def check_email(sender, subject, body):
         score += 10
         reasons.append("Uses a generic greeting instead of your name")
 
-    urls = list(set(re.findall(r"https?://[^\s<>\"']+", body)))
-    for url in urls[:5]:
-        if re.match(r"https?://\d+\.\d+\.\d+\.\d+", url):
-            score += 35
-            reasons.append(f"Contains a link using a raw IP address: {url}")
-        elif any(short in url.lower() for short in SHORTENERS):
-            score += 15
-            reasons.append(f"Contains a shortened link (hides real destination): {url}")
+    # Deduplicate in input order, so the same message is assessed consistently.
+    urls = list(dict.fromkeys(re.findall(r"https?://[^\s<>\"']+", body, flags=re.IGNORECASE)))
+    incomplete = len(urls) > MAX_EMAIL_LINKS
+    if incomplete:
+        reasons.append("Some links were not scanned (maximum five per email).")
+
+    for url in urls[:MAX_EMAIL_LINKS]:
+        parsed = parse_http_url(url)
+        if parsed:
+            host = parsed.hostname.lower().rstrip(".")
+            try:
+                ipaddress.ip_address(host)
+                score += 35
+                reasons.append(f"Contains a link using a raw IP address: {url}")
+            except ValueError:
+                if any(host == short or host.endswith("." + short) for short in SHORTENERS):
+                    score += 15
+                    reasons.append(f"Contains a shortened link (hides real destination): {url}")
 
         url_check = check_url(url)
         if url_check["risk"] == "HIGH":
             score += 60
             reasons.append(f"Flagged malicious link ({url_check['source']}): {url}")
+        elif url_check["risk"] == "MED":
+            incomplete = True
+            reasons.append(f"Link reputation not fully checked: {url_check['source']}")
+
+    if incomplete:
+        score = max(score, 25)
 
     score = min(score, 100)
     risk = "HIGH" if score >= 50 else "MED" if score >= 25 else "LOW"
@@ -328,6 +413,8 @@ def home():
 
     if request.method == "POST":
         mode = request.form.get("mode", "url")
+        if mode not in ("url", "email"):
+            return "Invalid scan mode", 400
         active_tab = mode
         if mode == "url":
             user_url = request.form.get("url", "")
